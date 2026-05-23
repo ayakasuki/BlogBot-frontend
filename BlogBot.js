@@ -296,7 +296,7 @@ document.addEventListener('DOMContentLoaded', () => {
             
             const stop1 = document.createElementNS(svgNS, "stop");
             stop1.setAttribute("offset", "0%");
-            stop1.setAttribute("stop-color", "#333333");
+            stop1.setAttribute("stop-color", "#ffffff");
             
             const stop2 = document.createElementNS(svgNS, "stop");
             stop2.setAttribute("offset", "100%");
@@ -1462,9 +1462,9 @@ document.addEventListener('DOMContentLoaded', () => {
         
         // 快捷按钮配置
         const quickButtons = [
-            { text: 'hello,Who are you?', message: '你好，你是谁' },
-            { text: 'Please tell me some things ...', message: '推荐几篇博客文章' },
-            { text: '2026 hot internet ...', message: '网络搜索2026互联网热梗' }
+            { text: '你好，你是谁?', message: '你好，你是谁' },
+            { text: '推荐几篇博客文章', message: '推荐几篇博客文章' },
+            { text: '2026热梗', message: '网络搜索2026互联网热梗' }
         ];
         
         quickButtons.forEach((btn, index) => {

@@ -621,6 +621,7 @@
 /* 输入框 */
 .message-input {
     flex: 1;
+    min-width: 0;
     height: 100%;
     padding: 0 10px;
     border: none;
@@ -639,10 +640,9 @@
 
 /* 发送按钮 */
 .send-button {
-    right: 10px;
-    position: fixed;
     width: 70px;
     height: 47px;
+    margin-left: 2px;
     background: var(--chat-primary);
     border: none;
     border-radius: 37px;
