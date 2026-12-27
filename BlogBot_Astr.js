@@ -984,7 +984,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 return { 
                     valid: true, 
                     account: data.account,
-                    realMasterQQ: data.realMasterQQ 
+                    realMasterQQ: data.realMasterQQ,
+                    blogUserId: data.blogUserId
                 };
             }
         } catch (error) {
@@ -2254,14 +2255,34 @@ logPanelClose.addEventListener('click', () => {
             }
         }
         
-        // 停止心跳 - 使用桥接器时不需要主动心跳
-        function stopHeartbeat() {
-            // 桥接器负责心跳管理，前端不需要实现
+        // 发送心跳 - 桥接器每 20 秒下发心跳，前端回执保持双向流量（防 CDN 空闲超时 1006）
+        function sendHeartbeat() {
+            // 桥接器会每 20 秒下发 meta_event/heartbeat，前端收到后回一条即可。
+            // 这条回执的作用是让 CDN 上的连接「有数据流动」，避免约 30 秒空闲被切（1006）。
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                try {
+                    socket.send(JSON.stringify({
+                        post_type: 'meta_event',
+                        meta_event_type: 'heartbeat',
+                        time: Math.floor(Date.now() / 1000)
+                    }));
+                } catch (e) {
+                    console.log('[HEARTBEAT] 回执发送失败:', e);
+                }
+            }
         }
         
-        // 发送心跳 - 使用桥接器时不需要主动心跳
-        function sendHeartbeat() {
-            // 桥接器负责心跳管理，前端不需要实现
+        // 周期回执，保证下行有心跳时上行也有流量（双向都要活）
+        let heartbeatReplyTimer = null;
+        function startHeartbeat() {
+            if (heartbeatReplyTimer) return;
+            heartbeatReplyTimer = setInterval(sendHeartbeat, 20000);
+        }
+        function stopHeartbeat() {
+            if (heartbeatReplyTimer) {
+                clearInterval(heartbeatReplyTimer);
+                heartbeatReplyTimer = null;
+            }
         }
         
         // 检查连接是否健康 - 简化版本：只检查服务器响应
@@ -2321,14 +2342,20 @@ logPanelClose.addEventListener('click', () => {
                     updateStatus('在线', '#4CAF50');
                     addSystemMessage('连接建立成功');
                     reconnectAttempts = 0;
+                    reconnectFailures = 0;
+                    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
                     connectionHealthy = true;
                     lastServerResponseTime = Date.now(); // 重置最后响应时间
                     
                     // 连接成功后，不再需要发送认证信息，由桥接器处理
                     console.log('[WS] 连接已建立，等待桥接器数据...');
                     
-                    stopHeartbeat();
-                    // 桥接器负责心跳管理，前端不需要主动心跳
+                    // 启动心跳回执（防 CDN 空闲超时 1006）
+                    startHeartbeat();
+
+                    // 身份与 UI 对齐：管理员显示真实 QQ / 普通用户显示虚拟号，
+                    // 避免重连后按钮还停在旧状态
+                    syncAdminUi(!!(isAdminMode && authToken));
                 };
                 
                 // API请求处理器 - 已移除：由桥接器处理API请求
@@ -2511,18 +2538,8 @@ logPanelClose.addEventListener('click', () => {
                     
                     // 当连接意外关闭时，只有在非正常关闭码时才尝试重连
                     // 1000是正常关闭，1001是客户端主动离开，这些情况不需要重连
-                    if (event.code !== 1000 && event.code !== 1001 && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-                        const delay = Math.min(30000, 1000 * Math.pow(2, reconnectAttempts));
-                        reconnectAttempts++;
-                        addSystemMessage(`将在 ${delay/1000} 秒后尝试重新连接...`);
-                        
-                        setTimeout(() => {
-                            if (connectionState !== 'connecting') {
-                                connectWebSocket();
-                            }
-                        }, delay);
-                    } else if (event.code !== 1000 && event.code !== 1001) {
-                        addSystemMessage('重连次数已达上限，请手动重试');
+                    if (event.code !== 1000 && event.code !== 1001) {
+                        scheduleReconnect();
                     }
                 };
                 
@@ -2535,15 +2552,102 @@ logPanelClose.addEventListener('click', () => {
         }
         
         // 处理重连
-        function handleReconnect() {
-            if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-                const delay = Math.min(30000, 1000 * Math.pow(2, reconnectAttempts));
-                reconnectAttempts++;
-                addSystemMessage(`将在 ${delay/1000} 秒后尝试重新连接...`);
-                setTimeout(connectWebSocket, delay);
-            } else {
-                addSystemMessage('重连次数已达上限，请手动重试');
+        // 关键修复：重连时必须先确认「前端当前身份」还能不能成立。
+        //   · 前端仍处于管理员模式且 authToken 依然有效 → 优先用 authToken 连回管理员
+        //   · 令牌已失效/后端不认 → 自动退出管理员模式，把按钮和 ID 同步回普通用户
+        // 以前这里只弹「重连次数已达上限，请手动重试」，UI 就一直卡在管理员状态。
+        let reconnectTimer = null;
+        let reconnectFailures = 0;
+
+        function scheduleReconnect() {
+            if (reconnectTimer) return;
+            // 指数退避但设上限，且不设总次数上限：网络抖动恢复后能自动回来，
+            // 不会因为连断几次就永久卡死等人手动点。
+            const delay = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectFailures, 4)));
+            reconnectFailures++;
+            addSystemMessage(`将在 ${Math.max(1, Math.round(delay / 1000))} 秒后尝试重新连接...`);
+
+            reconnectTimer = setTimeout(async () => {
+                reconnectTimer = null;
+                await resolveIdentityBeforeReconnect();
+                connectWebSocket(true);
+            }, delay);
+        }
+
+        // 重连前对齐身份：能用管理员凭证就连回管理员，不能就自动降级为普通用户
+        async function resolveIdentityBeforeReconnect() {
+            if (!isAdminMode || !authToken) return; // 本来就是普通用户，无需处理
+
+            try {
+                const res = await fetch(`${config.AUTH_API_URL}/auth/verify?token=${encodeURIComponent(authToken)}`);
+                const data = await res.json();
+                if (data.valid) {
+                    // 管理员凭证仍有效：保持管理员身份，并对齐到该会话的 blog id
+                    if (data.blogUserId) {
+                        currentUserId = data.blogUserId;
+                        localStorage.setItem('user_id', currentUserId);
+                    }
+                    if (data.realMasterQQ) {
+                        currentMasterQQ = data.realMasterQQ;
+                        syncAdminUi(true);
+                    }
+                    console.log('[RECONNECT] 管理员凭证有效，继续以管理员身份重连');
+                    return;
+                }
+            } catch (e) {
+                console.log('[RECONNECT] 校验管理员凭证失败，将按普通用户重连:', e);
             }
+
+            // 凭证失效：自动退出管理员模式（不等人按按钮），UI 同步回普通用户
+            console.log('[RECONNECT] 管理员凭证已失效，自动退出管理员模式');
+            authToken = null;
+            isAdminMode = false;
+            currentMasterQQ = null;
+            localStorage.removeItem('auth_token');
+            syncAdminUi(false);
+            addSystemMessage('管理员身份已失效，已自动切回普通用户模式');
+        }
+
+        // 把管理员 UI 状态（按钮/徽章/ID 显示）同步到指定状态，避免「前端还显示管理员」
+        function syncAdminUi(admin) {
+            const badge = document.getElementById('adminModeBadge');
+            if (badge) badge.style.display = admin ? 'block' : 'none';
+
+            // adminEntryButton 是 initChatSystem() 内的局部常量，这里按类名查询，
+            // 避免跨作用域访问导致 ReferenceError。
+            const btn = document.querySelector('.chat-admin-btn');
+            if (btn) {
+                if (admin) {
+                    btn.classList.add('admin-btn-active');
+                    btn.innerHTML = '<img src="https://cdn.ayakasuki.com/diy/static/chatbot/assets/CodeBubbyAssets/16_268/17.svg" alt="管理员">';
+                } else {
+                    btn.classList.remove('admin-btn-active');
+                    btn.innerHTML = '<img src="https://cdn.ayakasuki.com/diy/static/chatbot/assets/CodeBubbyAssets/3_356/10.svg" alt="管理员">';
+                }
+            }
+
+            // ID 显示：管理员显示真实 QQ，普通用户显示 blog- 虚拟号
+            const sessionIdEl = document.getElementById('botInfoSessionId');
+            const barcodeEl = document.getElementById('botInfoBarcode');
+            if (sessionIdEl) {
+                let displayId;
+                if (admin && currentMasterQQ) {
+                    displayId = String(currentMasterQQ);
+                } else if (currentUserId) {
+                    const shortId = currentUserId.startsWith('blog-')
+                        ? currentUserId.substring(5, 13)
+                        : currentUserId.substring(0, 8);
+                    displayId = `blog-${shortId}`;
+                }
+                if (displayId) {
+                    sessionIdEl.textContent = displayId;
+                    if (barcodeEl) generateGradientBarcode(displayId, barcodeEl);
+                }
+            }
+        }
+
+        function handleReconnect() {
+            scheduleReconnect();
         }
         
         // 发送消息
