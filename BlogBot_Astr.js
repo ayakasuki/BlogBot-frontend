@@ -1050,8 +1050,29 @@ document.addEventListener('DOMContentLoaded', () => {
         
         authToken = null;
         isAdminMode = false;
+        currentMasterQQ = null;
         welcomeMessageShown = false; // 重置欢迎消息标记，下次普通用户登录时可以显示
         localStorage.removeItem('auth_token');
+        
+        // 退出管理员后必须 force 重连，换回普通用户的 user_token 连接，
+        // 否则后端仍会把这条连接当成管理员（身份不会自动回落）。
+        if (currentUserId) {
+            connectWebSocket(true);
+        }
+        
+        // UI：ID 显示切回普通用户的 blog- 虚拟号（与管理员模式显示真实 QQ 相对应）
+        const sessionIdEl = document.getElementById('botInfoSessionId');
+        const barcodeEl = document.getElementById('botInfoBarcode');
+        if (sessionIdEl && currentUserId) {
+            const shortId = currentUserId.startsWith('blog-')
+                ? currentUserId.substring(5, 13)
+                : currentUserId.substring(0, 8);
+            const displayId = `blog-${shortId}`;
+            sessionIdEl.textContent = displayId;
+            if (barcodeEl) generateGradientBarcode(displayId, barcodeEl);
+        }
+        const badge = document.getElementById('adminModeBadge');
+        if (badge) badge.style.display = 'none';
     }
 
     // 创建UI元素
@@ -2260,8 +2281,11 @@ logPanelClose.addEventListener('click', () => {
         }
         
         // 连接WebSocket
-        function connectWebSocket() {
-            if (socket && (socket.readyState === WebSocket.OPEN || 
+        // force=true 时忽略"已连接就直接 return"的守卫，强制断开重连。
+        // 切换身份（普通用户 ↔ 管理员）必须强制重连，否则会一直沿用旧连接的
+        // 身份令牌，导致登录了管理员却仍被当成普通用户（映射回虚拟号）。
+        function connectWebSocket(force) {
+            if (!force && socket && (socket.readyState === WebSocket.OPEN || 
                            socket.readyState === WebSocket.CONNECTING)) {
                 return;
             }
@@ -3077,15 +3101,11 @@ adminLoginButton.addEventListener('click', async () => {
         adminEntryButton.classList.add('admin-btn-active');
         adminEntryButton.innerHTML = '<img src="https://cdn.ayakasuki.com/diy/static/chatbot/assets/CodeBubbyAssets/16_268/17.svg" alt="管理员">';
         
-        // 更新条形码（管理员模式使用管理员QQ）
+        // 更新条形码（管理员模式直接显示管理员真实 QQ，不再伪装成 blog- 前缀）
         const sessionIdElAdmin = document.getElementById('botInfoSessionId');
         const barcodeElAdmin = document.getElementById('botInfoBarcode');
         if (result.realMasterQQ && sessionIdElAdmin) {
-            let displayId = result.realMasterQQ;
-            if (!displayId.startsWith('blog-')) {
-                const shortId = displayId.substring(0, 8);
-                displayId = `blog-${shortId}`;
-            }
+            const displayId = String(result.realMasterQQ);
             sessionIdElAdmin.textContent = displayId;
             if (barcodeElAdmin) {
                 generateGradientBarcode(displayId, barcodeElAdmin);
@@ -3095,8 +3115,9 @@ adminLoginButton.addEventListener('click', async () => {
         addSystemMessage('管理员登录成功！');
         addSystemMessage(`检测到有效管理员令牌，已进入管理员模式`);
         
-        // 连接WebSocket
-        connectWebSocket();
+        // 连接WebSocket —— 必须 force 重连，用 authToken 换掉旧的 user_token 连接，
+        // 否则后端仍按普通用户处理，把管理员映射成虚拟号。
+        connectWebSocket(true);
     } else {
         // 登录失败，显示错误
         showAdminLoginError(result.message || '账号或密码错误');
