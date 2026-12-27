@@ -1784,6 +1784,7 @@ logPanelClose.addEventListener('click', () => {
         
         // 连接健康监控相关
         let lastServerResponseTime = Date.now();
+        let lastUplinkTime = Date.now();   // 最后一次成功上行（心跳回执）时间
         const RESPONSE_TIMEOUT = 300000;
         
         function processClickableText(text) {
@@ -2256,9 +2257,10 @@ logPanelClose.addEventListener('click', () => {
         }
         
         // 发送心跳 - 桥接器每 20 秒下发心跳，前端回执保持双向流量（防 CDN 空闲超时 1006）
+        // 15 秒一次：留足余量给浏览器后台定时器降频（Chrome 后台标签可能把
+        // setInterval 压到 60 秒一次），确保实际上行间隔仍小于 CDN 的空闲阈值。
+        const HEARTBEAT_SEND_INTERVAL = 15000;
         function sendHeartbeat() {
-            // 桥接器会每 20 秒下发 meta_event/heartbeat，前端收到后回一条即可。
-            // 这条回执的作用是让 CDN 上的连接「有数据流动」，避免约 30 秒空闲被切（1006）。
             if (socket && socket.readyState === WebSocket.OPEN) {
                 try {
                     socket.send(JSON.stringify({
@@ -2266,38 +2268,60 @@ logPanelClose.addEventListener('click', () => {
                         meta_event_type: 'heartbeat',
                         time: Math.floor(Date.now() / 1000)
                     }));
+                    // 记下最后一次"成功上行"的时间，供本地健康判定用
+                    lastUplinkTime = Date.now();
                 } catch (e) {
                     console.log('[HEARTBEAT] 回执发送失败:', e);
                 }
             }
         }
         
-        // 周期回执，保证下行有心跳时上行也有流量（双向都要活）
+        // 周期回执，保证下行有心跳时上行也有流量（双向都要活）。
+        // 用递归 setTimeout 而不是 setInterval：即使某次被浏览器节流延迟，
+        // 也不会累积成"心跳漂移"，能更快回到正常节奏。
         let heartbeatReplyTimer = null;
+        let heartbeatStopped = false;
+        function scheduleNextHeartbeat() {
+            if (heartbeatStopped) return;
+            heartbeatReplyTimer = setTimeout(() => {
+                sendHeartbeat();
+                scheduleNextHeartbeat();
+            }, HEARTBEAT_SEND_INTERVAL);
+        }
         function startHeartbeat() {
             if (heartbeatReplyTimer) return;
-            heartbeatReplyTimer = setInterval(sendHeartbeat, 20000);
+            heartbeatStopped = false;
+            sendHeartbeat();          // 立刻发一次，避免刚连上就等 15 秒
+            scheduleNextHeartbeat();
         }
         function stopHeartbeat() {
+            heartbeatStopped = true;
             if (heartbeatReplyTimer) {
-                clearInterval(heartbeatReplyTimer);
+                clearTimeout(heartbeatReplyTimer);
                 heartbeatReplyTimer = null;
             }
         }
         
-        // 检查连接是否健康 - 简化版本：只检查服务器响应
+        // 检查连接是否健康 - 基于"是否还在收到服务器数据"
+        // 服务端每 20 秒下发一次心跳，所以正常情况 90 秒内必有数据进来。
+        // 注意：旧代码写的是 RESPONSE_TIMEOUT * 3，而 RESPONSE_TIMEOUT 是 300000，
+        // 实际阈值变成 15 分钟（注释却写 90 秒），等于这条检测形同虚设。
+        const SERVER_SILENCE_TIMEOUT = 90000;
         function checkConnectionHealth() {
-            const now = Date.now();
-            const timeSinceLastResponse = now - lastServerResponseTime;
-            
-            // 只有在长时间没有收到服务器响应时才认为连接失效
-            if (timeSinceLastResponse > RESPONSE_TIMEOUT * 3) { // 90秒无响应认为断连
-                console.log('[HEALTH] 长时间未收到服务器响应，连接可能已失效');
+            if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+
+            const silence = Date.now() - lastServerResponseTime;
+            if (silence > SERVER_SILENCE_TIMEOUT) {
+                console.log(`[HEALTH] ${Math.round(silence / 1000)}s 未收到服务器数据，重建连接`);
                 addSystemMessage('检测到连接异常，正在重新连接...');
-                handleReconnect();
+                // 主动关闭：半开连接（CDN 已断但本地不知）必须靠这一下才能真正恢复
+                try { socket.close(); } catch (e) {}
+                socket = null;
+                stopHeartbeat();
+                reconnectFailures = 0;
+                scheduleReconnect();
                 return false;
             }
-            
             return true;
         }
         
@@ -2664,22 +2688,22 @@ logPanelClose.addEventListener('click', () => {
             
             // 设置消息超时检查
             const timeoutId = setTimeout(() => {
-                // 检查是否在发送消息后长时间没有收到服务器响应
+                // 检查是否在发送消息后长时间没有收到服务器响应。
+                // 注意：服务端每 20 秒有心跳，lastServerResponseTime 会持续刷新，
+                // 所以正常情况下本判断不会误杀。这里只看"服务器是否还活着"，
+                // 不复位连接（复连交给 checkConnectionHealth）。
                 const timeSinceLastResponse = Date.now() - lastServerResponseTime;
-                if (timeSinceLastResponse > 60000) { // 60秒没有响应
-                    console.log('[MSG TIMEOUT] 发送消息后长时间未收到回复，连接可能已失效');
+                if (timeSinceLastResponse > 90000) { // 90秒没有任何服务器数据
+                    console.log('[MSG TIMEOUT] 服务器长时间无任何数据，连接可能已失效');
                     addSystemMessage('长时间未收到回复，连接可能异常，正在重新连接...');
                     
-                    // 关闭现有连接
                     if (socket) {
-                        try {
-                            socket.close();
-                        } catch (e) {}
+                        try { socket.close(); } catch (e) {}
                         socket = null;
                     }
-                    
-                    reconnectAttempts = 0;
-                    connectWebSocket();
+                    stopHeartbeat();
+                    reconnectFailures = 0;
+                    scheduleReconnect();
                 }
             }, 30000); // 30秒后检查
             
@@ -3330,11 +3354,13 @@ adminLoginButton.addEventListener('click', async () => {
             });
             
             // 拖动窗口
-            const header = chatWindow.querySelector('.chat-header');
+            // 注意：header 的类名是 chat-header-main（1202 行），旧代码误写成 .chat-header，
+            // 查不到就是 null，接着 addEventListener 直接抛错，把整个 initChatSystem 打断。
+            const header = chatWindow.querySelector('.chat-header-main') || chatWindow.querySelector('.chat-header');
             let isDragging = false;
             let dragStartX, dragStartY, dragStartLeft, dragStartTop;
             
-            header.addEventListener('mousedown', (e) => {
+            if (header) header.addEventListener('mousedown', (e) => {
                 if (e.target.closest('.admin-entry-button') || e.target.closest('#statusIndicator')) {
                     return;
                 }
@@ -3425,57 +3451,33 @@ adminLoginButton.addEventListener('click', async () => {
             const sleepDuration = now - lastActiveTime;
                     
             console.log(`[WAKEUP] 页面恢复，休眠时长: ${Math.round(sleepDuration / 1000)}秒`);
-                    
-            // 如果休眠超过60秒，才强制重连
-            // 这样可以避免用户只是切换到其他标签页或窗口时的频繁重连
-            if (sleepDuration > 60000) {
-                addSystemMessage('检测到页面曾被长时间休眠，正在重新连接...');
-                        
-                // 关闭现有连接（无论状态如何）
+
+            // 页面刚从后台/休眠中恢复时，浏览器很可能已经把 setInterval 降频甚至冻结，
+            // 这期间 CDN 那头早就把连接回收了（表现为"挂着不动一段时间就断"）。
+            // 所以只要休眠超过 30 秒就直接重建连接，不要试图复用这条"看起来还 OPEN"的连接。
+            if (sleepDuration > 30000) {
+                console.log('[WAKEUP] 休眠超过30秒，重建连接');
                 if (socket) {
-                    try {
-                        console.log('[WAKEUP] 关闭旧连接...');
-                        socket.close();
-                    } catch (e) {
-                        console.log('[WAKEUP] 关闭旧连接时出错:', e);
-                    }
+                    try { socket.close(); } catch (e) {}
                     socket = null;
                 }
-                        
-                // 停止旧的心跳
                 stopHeartbeat();
-                        
-                // 重置连接状态
                 connectionHealthy = false;
-                reconnectAttempts = 0;
-                        
-                // 延迟一小段时间后重连，确保旧连接完全关闭
+                reconnectFailures = 0;
+
+                if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
                 setTimeout(() => {
                     console.log('[WAKEUP] 开始重新连接...');
-                    connectWebSocket();
-                }, 500);
+                    resolveIdentityBeforeReconnect().then(() => connectWebSocket(true));
+                }, 300);
             } else if (sleepDuration > 5000) {
-                // 短时间休眠（5-60秒），只检查连接状态，不强制重连
-                console.log('[WAKEUP] 短时间休眠，检查连接状态...');
+                // 短时间不可见（5~30秒）：先发一次心跳探活，不盲目重连
+                console.log('[WAKEUP] 短时间休眠，探活');
                 if (socket && socket.readyState === WebSocket.OPEN) {
-                    try {
-                        sendHeartbeat();
-                        console.log('[WAKEUP] 发送心跳验证连接状态');
-                    } catch (e) {
-                        console.log('[WAKEUP] 心跳发送失败，连接可能已失效');
-                        addSystemMessage('连接异常，正在重新连接...');
-                        
-                        // 关闭现有连接
-                        if (socket) {
-                            try {
-                                socket.close();
-                            } catch (e) {}
-                            socket = null;
-                        }
-                        
-                        reconnectAttempts = 0;
-                        connectWebSocket();
-                    }
+                    sendHeartbeat();
+                } else {
+                    reconnectFailures = 0;
+                    scheduleReconnect();
                 }
             }
                     
@@ -3526,37 +3528,23 @@ adminLoginButton.addEventListener('click', async () => {
          * 优化：降低检查频率，减少误触发
          */
         function startConnectionMonitor() {
-            // 每2分钟检查一次连接健康状态
+            // 每 30 秒检查一次（旧版每 2 分钟，发现假死太慢）。
+            // 统一走 checkConnectionHealth()，避免各处置不同阈值。
             setInterval(() => {
-                if (socket && socket.readyState === WebSocket.OPEN) {
-                    // 检查是否长时间没有收到服务器响应
-                    const now = Date.now();
-                    const timeSinceLastResponse = now - lastServerResponseTime;
-                    
-                    // 如果超过90秒没有收到服务器响应，才认为连接可能已失效
-                    if (timeSinceLastResponse > 90000) {
-                        console.log('[MONITOR] 长时间未收到服务器响应，连接可能已失效，发送心跳确认');
-                        try {
-                            sendHeartbeat();
-                            console.log('[MONITOR] 发送心跳验证连接状态');
-                        } catch (e) {
-                            console.log('[MONITOR] 心跳发送失败，连接已失效');
-                            addSystemMessage('连接异常，正在重新连接...');
-                            
-                            // 关闭现有连接
-                            if (socket) {
-                                try {
-                                    socket.close();
-                                } catch (e) {}
-                                socket = null;
-                            }
-                            
-                            reconnectAttempts = 0;
-                            connectWebSocket();
-                        }
+                if (!socket) return;
+
+                // 半开连接：readyState 还是 OPEN 但 CDN 那头早断了。
+                // 浏览器不会立刻感知，靠"多久没收到服务器数据"来识别。
+                if (socket.readyState === WebSocket.OPEN) {
+                    checkConnectionHealth();
+                } else if (socket.readyState === WebSocket.CLOSED) {
+                    // 已经关了但重连没排上（例如被浏览器冻结后唤醒），补一次
+                    if (!reconnectTimer) {
+                        console.log('[MONITOR] 检测到连接已关闭，主动重连');
+                        scheduleReconnect();
                     }
                 }
-            }, 120000); // 每2分钟检查一次
+            }, 30000); // 每30秒检查一次
             
             console.log('[MONITOR] 连接健康监控已启动');
         }
@@ -3580,32 +3568,23 @@ adminLoginButton.addEventListener('click', async () => {
             
             // 页面获得焦点时，检查连接是否健康
             if (socket && socket.readyState === WebSocket.OPEN) {
-                const now = Date.now();
-                const timeSinceLastResponse = now - lastServerResponseTime;
-                
-                // 如果超过60秒没有收到服务器响应，才发送心跳确认连接
-                // 这样可以避免用户只是短暂切换窗口时的频繁检查
+                const timeSinceLastResponse = Date.now() - lastServerResponseTime;
+
+                // 超过 60 秒没有任何服务器数据 → 基本可以确定 CDN 那头已经断了
+                // （服务端每 20 秒有心跳，正常不会超过 60 秒）。直接重建连接。
                 if (timeSinceLastResponse > 60000) {
-                    console.log('[FOCUS] 页面获得焦点，长时间未收到响应，发送心跳确认');
-                    try {
-                        sendHeartbeat();
-                        console.log('[FOCUS] 发送心跳验证连接状态');
-                    } catch (e) {
-                        console.log('[FOCUS] 心跳发送失败，连接可能已失效');
-                        addSystemMessage('连接异常，正在重新连接...');
-                        
-                        // 关闭现有连接
-                        if (socket) {
-                            try {
-                                socket.close();
-                            } catch (e) {}
-                            socket = null;
-                        }
-                        
-                        reconnectAttempts = 0;
-                        connectWebSocket();
-                    }
+                    console.log('[FOCUS] 长时间无服务器数据，重建连接');
+                    try { socket.close(); } catch (e) {}
+                    socket = null;
+                    stopHeartbeat();
+                    reconnectFailures = 0;
+                    scheduleReconnect();
+                } else {
+                    sendHeartbeat();   // 一切正常，顺手补一次上行
                 }
+            } else if (!socket) {
+                reconnectFailures = 0;
+                scheduleReconnect();
             }
         });
         
@@ -3618,9 +3597,11 @@ adminLoginButton.addEventListener('click', async () => {
         window.addEventListener('online', () => {
             console.log('[NETWORK] 网络已恢复');
             addSystemMessage('网络连接已恢复');
+            // 网络恢复时旧的连接几乎肯定已失效（半开），不要盲目复用，
+            // 走统一重连流程（会先对齐管理员身份再建连）。
             if (!socket || socket.readyState !== WebSocket.OPEN) {
-                reconnectAttempts = 0;
-                connectWebSocket();
+                reconnectFailures = 0;
+                scheduleReconnect();
             }
         });
         
